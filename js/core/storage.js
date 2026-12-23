@@ -12,7 +12,7 @@ import {
   doc,
   getDoc,
   serverTimestamp,
-  setDoc
+  runTransaction
 } from 'https://www.gstatic.com/firebasejs/13.1.0/firebase-firestore.js';
 
 /** Legacy/guest localStorage key; kept for schema compatibility. */
@@ -20,6 +20,7 @@ export const STORE = 'dcl.v2';
 
 const CLOUD_SCHEMA_VERSION = 1;
 const CLOUD_DEBOUNCE_MS = 650;
+const MAX_LEARNING_EVENTS = 5000;
 const accountStore = uid => `${STORE}.user.${uid}`;
 const cloudDoc = uid => doc(db, 'users', uid, 'progress', 'overview');
 
@@ -141,6 +142,14 @@ function mergeProgress(localValue, cloudValue, localTime = 0, cloudTime = 0) {
     else if (b === undefined) stats[key] = a;
   }
 
+  const eventById = new Map();
+  for (const event of [...(cloud.notes.learningEvents || []), ...(local.notes.learningEvents || [])]) {
+    if (event && event.id) eventById.set(event.id, event);
+  }
+  const learningEvents = [...eventById.values()]
+    .sort((a, b) => (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0))
+    .slice(0, MAX_LEARNING_EVENTS);
+
   return normaliseProgress({
     ...newer,
     visited: mergeTimestampMaps(local.visited, cloud.visited),
@@ -148,7 +157,7 @@ function mergeProgress(localValue, cloudValue, localTime = 0, cloudTime = 0) {
     ach: mergeTimestampMaps(local.ach, cloud.ach),
     runs,
     stats,
-    notes: { ...older.notes, ...newer.notes },
+    notes: { ...older.notes, ...newer.notes, learningEvents },
     tut: { ...older.tut, ...newer.tut },
     theme: newer.theme,
     last: newer.last || older.last || '',
@@ -157,6 +166,25 @@ function mergeProgress(localValue, cloudValue, localTime = 0, cloudTime = 0) {
 
 let activeUid = null;
 let activationToken = 0;
+
+/**
+ * Capture an immutable progress snapshot and its activation generation for account-scoped
+ * asynchronous publications. The generation changes on every account/guest activation,
+ * including A -> B -> A transitions.
+ */
+export function captureProgressSession() {
+  const token = activationToken;
+  const uid = activeUid;
+  const progress = typeof structuredClone === 'function'
+    ? structuredClone(P)
+    : JSON.parse(JSON.stringify(P));
+  return Object.freeze({ uid, token, progress });
+}
+
+export function isProgressSessionCurrent(session) {
+  return Boolean(session && session.uid && activeUid === session.uid && activationToken === session.token);
+}
+
 let cloudReady = false;
 let syncTimer = null;
 let writeQueue = Promise.resolve();
@@ -194,6 +222,9 @@ export const save = () => {
  */
 export async function activateProgressForUser(uid) {
   if (!uid) return false;
+  // Option A: safely merge the current guest snapshot into this account. The guest key
+  // has no UID, so it is consumed only after it has been copied into the signed-in cache.
+  const guestSnapshot = readSnapshot(STORE);
   const token = ++activationToken;
   clearSyncTimer();
   activeUid = uid;
@@ -220,17 +251,39 @@ export async function activateProgressForUser(uid) {
         cloudTime
       );
     }
+    if (guestSnapshot?.progress) {
+      P = mergeProgress(
+        guestSnapshot.progress,
+        P,
+        guestSnapshot.clientUpdatedAt,
+        Math.max(localSnapshot?.clientUpdatedAt || 0, cloudTime)
+      );
+    }
 
     cloudReady = true;
-    // Save the merged local cache immediately and upload it once the debounce expires.
+    // Persist the combined account + guest snapshot before removing the unowned guest key.
     save();
+    if (guestSnapshot) {
+      try { localStorage.removeItem(STORE); } catch (error) {}
+    }
     return true;
   } catch (error) {
     // Authentication still works offline. Keep local progress, but don't upload until a cloud read
     // succeeds; this prevents a failed read from overwriting data that already exists in Firestore.
     if (token === activationToken && activeUid === uid) {
+      if (guestSnapshot?.progress) {
+        P = mergeProgress(
+          guestSnapshot.progress,
+          P,
+          guestSnapshot.clientUpdatedAt,
+          localSnapshot?.clientUpdatedAt || 0
+        );
+      }
       cloudReady = false;
       persistLocal(P, uid);
+      if (guestSnapshot) {
+        try { localStorage.removeItem(STORE); } catch (storageError) {}
+      }
       console.warn('[BitSecure] Cloud progress could not be loaded; using this account’s local cache.', error);
     }
     return false;
@@ -254,12 +307,36 @@ export async function flushProgressSync() {
 
   const write = async () => {
     if (activeUid !== uid || activationToken !== token || !cloudReady) return false;
-    await setDoc(cloudDoc(uid), {
-      schemaVersion: CLOUD_SCHEMA_VERSION,
-      clientUpdatedAt,
-      updatedAt: serverTimestamp(),
-      progress,
+    // Merge against the latest cloud snapshot inside a Firestore transaction. This prevents
+    // a device with an older cached snapshot from replacing events uploaded by another device.
+    const ref = cloudDoc(uid);
+    let mergedProgress = progress;
+    let mergedClientTime = clientUpdatedAt;
+    await runTransaction(db, async transaction => {
+      const latest = await transaction.get(ref);
+      const cloudData = latest.exists() ? latest.data() : null;
+      const cloudProgress = cloudData?.progress
+        ? normaliseProgress(cloudData.progress)
+        : fresh();
+      const cloudTime = Number(cloudData?.clientUpdatedAt) || 0;
+      mergedProgress = mergeProgress(progress, cloudProgress, clientUpdatedAt, cloudTime);
+      mergedClientTime = Math.max(clientUpdatedAt, cloudTime);
+      transaction.set(ref, {
+        schemaVersion: CLOUD_SCHEMA_VERSION,
+        clientUpdatedAt: mergedClientTime,
+        updatedAt: serverTimestamp(),
+        progress: mergedProgress,
+      });
     });
+    if (activeUid === uid && activationToken === token) {
+      const inMemoryEventIds = new Set((P.notes?.learningEvents || []).map(event => event?.id).filter(Boolean));
+      const committedEventIds = new Set((mergedProgress.notes?.learningEvents || []).map(event => event?.id).filter(Boolean));
+      // Preserve events recorded while the transaction was in flight, then queue another flush.
+      P = mergeProgress(P, mergedProgress, Date.now(), mergedClientTime);
+      persistLocal(P, uid, Math.max(Date.now(), mergedClientTime));
+      const hasUncommittedEvents = [...inMemoryEventIds].some(id => !committedEventIds.has(id));
+      if (hasUncommittedEvents) scheduleCloudSync();
+    }
     return true;
   };
 
@@ -271,6 +348,19 @@ export async function flushProgressSync() {
     console.warn('[BitSecure] Cloud progress could not be saved; it remains in this device’s local cache.', error);
     return false;
   }
+}
+
+/**
+ * Activate the browser-local guest snapshot. Guests never receive a Firebase UID and never
+ * schedule Firestore writes; save() continues to persist to the legacy dcl.v2 key.
+ */
+export function activateGuestProgress() {
+  activationToken++;
+  clearSyncTimer();
+  activeUid = null;
+  cloudReady = false;
+  P = normaliseProgress(readSnapshot(STORE)?.progress || fresh());
+  return P;
 }
 
 /**

@@ -29,15 +29,27 @@
 
 import { DC, S } from '../core/state.js';
 import { P, save } from '../core/storage.js';
+import { recordRecentlyViewed } from '../core/recently-viewed.js';
 import { icon, vd } from '../core/ui-helpers.js';
 import { $, esc } from '../core/utils.js';
 import { CORE, GROUPS, modById } from '../modules/registry.js';
-import { renderDash } from './dashboard.js';
-import { crumbs, refreshNav, setStage } from './navigation.js';
+import { crumbs, setStage } from './navigation.js';
+import { renderDaily, renderHome, renderProfile, renderZone } from '../game/screens.js';
+import { renderBookmarks, renderRecentlyViewed } from './dashboard.js';
+import { renderFlow } from '../game/flow.js';
+import { ZONES } from '../game/data.js';
+import { checkMeta, updatePill, visitXp } from '../game/store.js';
 import { checkAch } from './progress.js';
 import { labSplit } from '../lab/packet-stage.js';
 import { labRecv } from '../lab/receiver-stage.js';
 import { labPrepare } from '../lab/transmission-stage.js';
+import { renderSupportPage } from './support.js';
+import { renderTableOfContents } from './table-of-contents.js';
+import { renderLearningPath } from './learning-path.js';
+import { renderMistakeNotebook } from './mistake-notebook.js';
+import { renderWeaknessAnalysis } from './weakness-analysis.js';
+import { renderCommunity } from '../social/community-screen.js';
+import { publishMyPublicProfile } from '../social/social-service.js';
 
 /**
  * DOM ids of the four core-lab screens, indexed by the number in #/lab/<n>.
@@ -63,7 +75,7 @@ export function route() {
   // so it suits single-page apps; changing it fires "hashchange" and adds a history entry (which
   // is what makes the back button work).
   const h = location.hash.replace(/^#\/?/, '');
-  const [kind, arg] = h.split('/');
+  const [kind, arg, sub] = h.split('/');
   // Invalidate any running core-lab animation (see transmit()).
   S.tok++;
   S.busy = false;
@@ -80,6 +92,8 @@ export function route() {
   }
   if (kind === 'lab' && stageIds[+arg]) {
     const i = +arg;
+    visitXp('lab' + i);
+    recordRecentlyViewed('lab' + i);
     currentKey = 'lab' + i;
     setStage(stageIds[i]);
     crumbs(['Core lab', CORE[i][0]]);
@@ -87,114 +101,200 @@ export function route() {
     if (i === 1) labSplit();
     if (i === 2) labPrepare();
     if (i === 3) labRecv();
-  } else if (kind === 'about' || kind === 'support') {
-    currentKey = kind;
-    renderInfoPage(kind);
+  } else if (kind === 'recent') {
+    currentKey = 'recent';
+    setStage('dash');
+    crumbs(['Dashboard', 'Recently Viewed']);
+    document.title = 'Recently Viewed · BitSecure';
+    renderRecentlyViewed();
+  } else if (kind === 'bookmarks') {
+    currentKey = 'bookmarks';
+    setStage('dash');
+    crumbs(['Dashboard', 'Bookmarked Modules']);
+    document.title = 'Bookmarked Modules · BitSecure';
+    renderBookmarks();
+  } else if (kind === 'contents') {
+    currentKey = 'contents';
+    setStage('info-page');
+    crumbs(['Explore', 'Table of Contents']);
+    document.title = 'Table of Contents · BitSecure';
+    cleanup = renderTableOfContents($('#info-page'));
+  } else if (kind === 'community' || kind === 'user') {
+    currentKey = kind === 'user' ? 'user-profile' : 'community';
+    setStage('info-page');
+    const page = $('#info-page');
+    if (kind === 'user') {
+      let username = '';
+      try {
+        username = decodeURIComponent(arg || '');
+      } catch {
+        location.hash = '#/community';
+        return;
+      }
+      // Validate before the breadcrumb sink and before renderCommunity's auth gate.
+      // Usernames are case-insensitive and follow the same 3-20 character policy as signup.
+      if (!/^[a-z0-9_]{3,20}$/i.test(username)) {
+        location.hash = '#/community';
+        return;
+      }
+      crumbs(['Community', '@' + username]);
+      document.title = '@' + username + ' · BitSecure';
+      cleanup = renderCommunity(page, 'user', username);
+    } else {
+      const section = ['followers', 'following'].includes(arg) ? arg : 'discover';
+      crumbs(['Community', section === 'discover' ? 'Discover learners' : section]);
+      document.title = 'Community · BitSecure';
+      cleanup = renderCommunity(page, section);
+    }
+  } else if (kind === 'privacy') {
+    currentKey = 'privacy';
+    setStage('info-page');
+    crumbs(['Privacy Policy']);
+    document.title = 'Privacy Policy · BitSecure';
+    const page = $('#info-page');
+    page.innerHTML = `
+      <div class="info-hero">
+        <span class="info-kicker">YOUR DATA &amp; YOUR CHOICES</span>
+        <h1>Privacy <span>Policy.</span></h1>
+        <p class="info-lead">How BitSecure handles account information, learning progress, browser storage, payments, and third-party services.</p>
+        <p><strong>Effective date: 21 November 2026</strong></p>
+      </div>
+      <section class="info-section">
+        <h2>Information we process</h2>
+        <p>Depending on how you use BitSecure, this may include your email address and Firebase user identifier; learning progress such as completed modules, quiz results, achievements, challenge activity and last-visited module; interface preferences; browser-stored cache and consent preferences; and, if you contribute, information processed by Razorpay to complete the hosted payment.</p>
+      </section>
+      <section class="info-section">
+        <h2>Why we use it</h2>
+        <p>We use this information to authenticate accounts, save and restore learning progress across devices, remember preferences, operate platform features, maintain security, and respond to support requests. Avoid entering passwords or other sensitive personal information into learning activities.</p>
+      </section>
+      <section class="info-section">
+        <h2>Services we use</h2>
+        <p>Firebase Authentication supports sign-in and Firestore stores account-related learning progress. Google provides the Google sign-in flow, and Google Fonts supplies website typography. When Support Us online payments are used, Razorpay hosts checkout and processes the payment. The Cloudflare Worker verifies checkout signatures, confirms payment status and amount with Razorpay, and stores limited transaction metadata (amount, currency, order/payment references, status and timestamps) in Firestore. Direct UPI QR payments go to the displayed payee and are not automatically confirmed by BitSecure. BitSecure does not collect or store card numbers, UPI PINs, or banking passwords. These providers have their own privacy terms.</p>
+      </section>
+      <section class="info-section">
+        <h2>Cookies and browser storage</h2>
+        <p>Essential browser storage supports core functionality, session-related state, preferences and cached learning progress. Your optional analytics choice is saved under <code>bitsecure.cookieConsent.v1</code>. The current consent component does not load an analytics or marketing tracker. You can reopen your choices using Cookie Settings in the footer. Clearing browser storage may remove local cache and preferences.</p>
+      </section>
+      <section class="info-section">
+        <h2>Community profiles</h2>
+        <p>When you use the signed-in BitSecure Community, your username, display name, XP and level, earned badges, completed modules, weekly league tier and rank, and learning streak are visible to other signed-in learners. Guest accounts cannot search or follow learners. Email addresses, quiz answers and private learning history are not included in public profiles.</p>
+      </section>
+      <section class="info-section">
+        <h2>Sharing, retention and security</h2>
+        <p>We do not sell personal information. Information is processed by the service providers above where needed to operate BitSecure, or disclosed when required by law or to protect users and the platform. Account progress may remain in Firestore while associated with your account; browser data remains until cleared. No fixed retention period or absolute security guarantee is made.</p>
+      </section>
+      <section class="info-section">
+        <h2>Your choices and deletion requests</h2>
+        <p>You can manage optional analytics preferences and clear browser storage. The current website does not provide a verified self-service account/data deletion workflow. For access, correction or deletion requests, contact the maintainers through the <a href="https://github.com/sahilvxky25/DC_Project" target="_blank" rel="noopener noreferrer">BitSecure GitHub repository</a>. Do not post passwords, verification codes or sensitive personal information in a public issue. A dedicated privacy email should be added before launch.</p>
+      </section>
+      <section class="info-section">
+        <h2>Children's privacy and policy updates</h2>
+        <p>BitSecure is an educational project and is not designed to knowingly collect children's personal information unlawfully. This policy may change as features and service providers change; the effective date above identifies its latest revision.</p>
+      </section>
+      <section class="info-cta"><div><span class="info-kicker">QUESTIONS?</span><h2>We're happy to hear from you.</h2><p>Contact the project maintainers through the repository, without sharing sensitive account details publicly.</p></div><a class="btn" href="https://github.com/sahilvxky25/DC_Project" target="_blank" rel="noopener noreferrer">Project repository ↗</a></section>`;
+  } else if (kind === 'mistakes') {
+    currentKey = 'mistakes';
+    setStage('info-page');
+    crumbs(['Learning', 'Mistake Notebook']);
+    document.title = 'Mistake Notebook · BitSecure';
+    cleanup = renderMistakeNotebook($('#info-page'));
+  } else if (kind === 'insights') {
+    currentKey = 'insights';
+    setStage('info-page');
+    crumbs(['Learning', 'My Learning Insights']);
+    document.title = 'My Learning Insights · BitSecure';
+    cleanup = renderWeaknessAnalysis($('#info-page'));
+  } else if (kind === 'learning-path') {
+    currentKey = 'learning-path';
+    setStage('info-page');
+    crumbs(['Learning', 'Guided Learning Path']);
+    document.title = 'Learning Path · BitSecure';
+    cleanup = renderLearningPath($('#info-page'));
+  } else if (kind === 'support') {
+    currentKey = 'support';
+    setStage('info-page');
+    crumbs(['Support Us']);
+    document.title = 'Support Us · BitSecure';
+    cleanup = renderSupportPage($('#info-page'));
+  } else if (kind === 'about') {
+    currentKey = 'about';
+    setStage('info-page');
+    crumbs(['About Us']);
+    document.title = 'About Us · BitSecure';
+    const page = $('#info-page');
+    page.innerHTML = `
+        <div class="info-hero">
+          <span class="info-kicker">ABOUT BITSECURE</span>
+          <h1>Making learning <span>interactive.</span></h1>
+          <p class="info-lead">We believe complex concepts become easier to understand when you can explore them, experiment with them, and see how they work.</p>
+          <p>BitSecure began as an interactive Data Communications learning lab. Our goal is to go beyond static notes and turn abstract ideas into hands-on experiences that learners can understand at their own pace.</p>
+        </div>
+        <section class="info-section">
+          <div class="info-section-heading"><span class="info-kicker">OUR VISION</span><h2>One learning platform. Many courses. Endless possibilities.</h2></div>
+          <p>We want to build simulations and visual learning tools for <strong>many different courses and disciplines</strong> — not just Data Communications. From computer science and electronics to mathematics, physics, and other engineering subjects, our long-term vision is to help learners understand concepts by interacting with them.</p>
+          <div class="info-feature-grid">
+            <article class="info-feature"><span class="info-feature-icon">◎</span><h3>Learn by doing</h3><p>Explore concepts through interactive experiments instead of only reading about them.</p></article>
+            <article class="info-feature"><span class="info-feature-icon">↗</span><h3>See the process</h3><p>Use visual steps, animations, and explanations to understand what happens behind the scenes.</p></article>
+            <article class="info-feature"><span class="info-feature-icon">✦</span><h3>Keep it accessible</h3><p>Create practical learning experiences that students can access and revisit as they learn.</p></article>
+          </div>
+        </section>
+        <section class="info-section">
+          <div class="info-section-heading"><span class="info-kicker">THE DEVELOPERS</span><h2>Built by learners, for learners.</h2></div>
+          <p>We are building this project with a shared interest in making technical education more visual, practical, and approachable.</p>
+          <div class="developer-grid">
+            <article class="developer-card"><div class="developer-avatar" aria-hidden="true">SP</div><h3>Sahil Patra</h3><p>Developer</p><a href="https://github.com/sahilvxky25" target="_blank" rel="noopener noreferrer">GitHub · @sahilvxky25 ↗</a></article>
+            <article class="developer-card"><div class="developer-avatar" aria-hidden="true">AA</div><h3>Aiyush Anand</h3><p>Developer</p><a href="https://github.com/AIYUSHH" target="_blank" rel="noopener noreferrer">GitHub · @AIYUSHH ↗</a></article>
+            <article class="developer-card"><div class="developer-avatar" aria-hidden="true">SR</div><h3>Somya Ranjan Suar</h3><p>Developer</p><a href="https://github.com/Somya22005" target="_blank" rel="noopener noreferrer">GitHub · @Somya22005 ↗</a></article>
+            
+          </div>
+        </section>
+        <section class="info-cta"><div><span class="info-kicker">EXPLORE THE PROJECT</span><h2>Learn, experiment, and build with us.</h2><p>Explore the source code, follow development, or share ideas for future simulations.</p></div><a class="btn" href="https://github.com/sahilvxky25/DC_Project" target="_blank" rel="noopener noreferrer">View on GitHub ↗</a></section>`;
   } else if (kind === 'm' && modById(arg)) {
     const m = modById(arg);
+    recordRecentlyViewed(m.id);
     currentKey = m.id;
-    renderModule(m);
+    const g = GROUPS.find(x => x.id === m.group);
+    setStage('mview');
+    crumbs([g ? g.name : 'Toolbox', m.title]);
+    document.title = `${m.title} · BitSecure`;
+    cleanup = renderFlow(m, $('#mview'), sub === 'play');
+  } else if (kind === 'zone' && ZONES.some(z => z.id === arg)) {
+    currentKey = 'zone-' + arg;
+    setStage('dash');
+    crumbs(['Map', ZONES.find(z => z.id === arg).name]);
+    document.title = 'BitSecure';
+    renderZone(arg);
+  } else if (kind === 'bookmarks') {
+    currentKey = 'bookmarks';
+    setStage('dash');
+    crumbs(['Bookmarked Modules']);
+    document.title = 'Bookmarked Modules · BitSecure';
+    renderBookmarks();
+  } else if (kind === 'profile' || kind === 'daily') {
+    currentKey = kind;
+    setStage('dash');
+    crumbs([kind === 'daily' ? 'Daily challenge' : 'Profile']);
+    document.title = 'BitSecure';
+    (kind === 'daily' ? renderDaily : renderProfile)();
   } else {
     currentKey = 'dash';
     setStage('dash');
-    crumbs(['Dashboard']);
-    document.title = 'Data Comms Lab';
-    renderDash();
+    crumbs(['Map']);
+    document.title = 'BitSecure';
+    renderHome();
   }
   // Remember the first visit time (an existing value is kept).
-  const isInfoPage = currentKey === 'about' || currentKey === 'support';
-  if (!isInfoPage) {
-    P.visited[currentKey] = P.visited[currentKey] || Date.now();
-    if (currentKey !== 'dash') P.last = currentKey;
-    checkAch();
-    save();
+  P.visited[currentKey] = P.visited[currentKey] || Date.now();
+  if (currentKey !== 'dash') P.last = currentKey;
+  checkAch();
+  checkMeta();
+  save();
+  if (window.__bitSecureAuthenticated && kind !== 'community' && kind !== 'user') {
+    void publishMyPublicProfile().catch(error => console.warn('[BitSecure] Public learner profile sync skipped.', error));
   }
-  refreshNav(currentKey);
+  updatePill();
   window.scrollTo(0, 0);
   document.body.classList.remove('nav-open');
   const v = $('#view');
   if (v) v.focus({ preventScroll: true });
-}
-
-/**
- * Shows a learning module: header, objectives, a body container, previous/next links, then calls m.mount(body).
- *
- * If mount() throws, the error is logged and a message is shown instead of breaking the whole app. The cleanup function mount returns is kept in `cleanup` for the next route() call.
- */
-function renderModule(m) {
-  const g = GROUPS.find(x => x.id === m.group),
-    idx = DC.mods.indexOf(m),
-    prev = DC.mods[idx - 1],
-    next = DC.mods[idx + 1];
-  const root = $('#mview');
-  setStage('mview');
-  crumbs([g.name, m.title]);
-  document.title = `${m.title} · Data Comms Lab`;
-  root.innerHTML = `<div class="head"><div class="eyebrow">${icon(g.icon)} ${g.name}</div><h2>${m.title}</h2><p>${m.desc}</p></div>
-    ${m.obj ? `<details class="obj"><summary>Learning objectives</summary><ul>${m.obj.map(o => `<li>${o}</li>`).join('')}</ul></details>` : ''}
-    <div id="mbody"></div>
-    <div class="foot">${prev ? `<a class="btn ghost" href="#/m/${prev.id}">← ${prev.title}</a>` : '<span></span>'}${next ? `<a class="btn" href="#/m/${next.id}">${next.title} →</a>` : '<a class="btn" href="#/">Back to dashboard</a>'}</div>`;
-  try {
-    // mount() may return a cleanup function (or nothing). Keep it for the next route() call.
-    cleanup = m.mount($('#mbody')) || null;
-  } catch (e) {
-    console.error(e);
-    $('#mbody').innerHTML = vd('bad', 'This module failed to load.', esc(e.message));
-  }
-}
-
-
-/** Render the public-facing About and Support pages without affecting learning progress. */
-function renderInfoPage(page) {
-  const root = $('#info-page');
-  setStage('info-page');
-  if (page === 'about') {
-    crumbs(['About BitSecure']);
-    document.title = 'About Us · BitSecure';
-    root.innerHTML = `
-      <div class="info-hero about-hero">
-        <span class="info-kicker">ABOUT BITSECURE</span>
-        <h1>Learning by doing.<br><span>Understanding by simulating.</span></h1>
-        <p>BitSecure is an interactive learning platform that turns complex technical concepts into practical, visual experiences. Instead of only reading how systems work, learners can experiment, observe what happens, and build a deeper understanding.</p>
-        <a class="btn" href="#/">Explore the lab <span aria-hidden="true">→</span></a>
-      </div>
-      <section class="info-section">
-        <div class="info-section-heading"><span class="info-kicker">OUR PURPOSE</span><h2>Make learning interactive</h2></div>
-        <div class="info-feature-grid">
-          <article class="info-card"><span class="info-icon" aria-hidden="true">◎</span><h3>Learn through experience</h3><p>Explore concepts with hands-on simulations, visual explanations, and guided experiments.</p></article>
-          <article class="info-card"><span class="info-icon" aria-hidden="true">⌁</span><h3>See what happens behind the scenes</h3><p>Break complex processes into understandable stages and follow how each part works.</p></article>
-          <article class="info-card"><span class="info-icon" aria-hidden="true">↗</span><h3>Build confidence</h3><p>Practice, test ideas, make mistakes safely, and learn at your own pace.</p></article>
-        </div>
-      </section>
-      <section class="info-section future-section">
-        <div class="info-section-heading"><span class="info-kicker">THE BIGGER VISION</span><h2>One platform. Simulations for many courses.</h2></div>
-        <p class="info-section-lead">BitSecure begins with Data Communications, but our ambition goes much further. We want to build interactive simulation experiences for a wide range of academic courses and disciplines, helping students understand difficult ideas by seeing and experimenting with them.</p>
-        <div class="discipline-list"><span>Computer Science</span><span>Electronics</span><span>Mathematics</span><span>Physics</span><span>Engineering</span><span>More disciplines to come</span></div>
-        <p class="info-muted">Our long-term goal is to make practical, visual learning tools more accessible to students and educators across different fields.</p>
-      </section>
-      <section class="info-section team-section">
-        <div class="info-section-heading"><span class="info-kicker">THE PEOPLE BEHIND THE PROJECT</span><h2>Meet the developers</h2><p>Built with curiosity, collaboration, and a shared interest in making technical education easier to explore.</p></div>
-        <div class="developer-grid">
-          <article class="developer-card"><div class="developer-avatar" aria-hidden="true">SP</div><h3>Sahil Patra</h3><p>Developer</p><a href="https://github.com/sahilvxky25" target="_blank" rel="noopener noreferrer">GitHub · @sahilvxky25 ↗</a></article>
-          <article class="developer-card"><div class="developer-avatar" aria-hidden="true">AA</div><h3>Aiyush Anand</h3><p>Developer</p><a href="https://github.com/AIYUSHH" target="_blank" rel="noopener noreferrer">GitHub · @AIYUSHH ↗</a></article>
-          <article class="developer-card"><div class="developer-avatar" aria-hidden="true">SR</div><h3>Somya Ranjan</h3><p>Developer</p><a href="https://github.com/Somya22005" target="_blank" rel="noopener noreferrer">GitHub · @Somya22005 ↗</a></article>
-        </div>
-      </section>
-      <section class="info-cta"><div><span class="info-kicker">KEEP EXPLORING</span><h2>Curiosity is where understanding begins.</h2><p>Try the lab and explore how data moves through a network.</p></div><div class="info-cta-actions"><a class="btn" href="#/">Open BitSecure <span aria-hidden="true">→</span></a><a class="btn ghost" href="https://github.com/sahilvxky25/DC_Project" target="_blank" rel="noopener noreferrer">View GitHub Repository ↗</a></div></section>`;
-  } else {
-    crumbs(['Support BitSecure']);
-    document.title = 'Support Us · BitSecure';
-    root.innerHTML = `
-      <div class="info-hero support-hero">
-        <span class="info-kicker">SUPPORT THE MISSION</span>
-        <h1>Help us make learning<br><span>more hands-on for everyone.</span></h1>
-        <p>We want to expand BitSecure beyond Data Communications and create useful, interactive simulations for students across many courses. Your encouragement can help us keep building.</p>
-      </div>
-      <section class="info-section support-content">
-        <div class="support-message"><span class="info-icon" aria-hidden="true">♡</span><h2>Why your support matters</h2><p>Support can help us dedicate more time to developing new course simulations, improving existing experiences, creating clearer animations and visual explanations, and keeping educational tools accessible to learners.</p></div>
-        <div class="support-list"><div><b>01</b><span><strong>More course simulations</strong><small>Bring interactive learning to new subjects and disciplines.</small></span></div><div><b>02</b><span><strong>Better learning experiences</strong><small>Improve usability, animations, accessibility, and explanations.</small></span></div><div><b>03</b><span><strong>Accessible education</strong><small>Keep building practical resources that learners can explore at their own pace.</small></span></div></div>
-      </section>
-      <section class="support-coming-soon"><span class="coming-soon-pill">COMING SOON</span><h2>Support us on Patreon</h2><p>We are preparing our Patreon page. Once it is live, this page will include a link for anyone who wants to support the project.</p><button class="btn" type="button" disabled aria-disabled="true">Patreon page coming soon</button><p class="info-muted">There is no payment link available yet. Please check back later.</p></section>
-      <div class="info-back-link"><a href="#/about">Learn more about our mission →</a><p><a href="https://github.com/sahilvxky25/DC_Project" target="_blank" rel="noopener noreferrer">Explore the project on GitHub ↗</a></p></div>`;
-  }
 }

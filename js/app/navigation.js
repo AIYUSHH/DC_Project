@@ -26,7 +26,7 @@ import { CORE, GROUPS } from '../modules/registry.js';
  * Builds the sidebar HTML: dashboard link, core-lab steps and one collapsible group per learning-path group.
  */
 export function buildNav() {
-  let h = `<a class="nav-link" href="#/" data-r="dash">${icon('dash')}<span>Dashboard</span></a>`;
+  let h = `<a class="nav-link" href="#/community" data-r="community">${icon('users')}<span>Community</span></a><a class="nav-link" href="#/mistakes" data-r="mistakes">${icon('notebook-pen')}<span>Mistake Notebook</span></a><a class="nav-link" href="#/learning-path" data-r="learning-path">${icon('route')}<span>Learning Path</span></a><a class="nav-link" href="#/contents" data-r="contents">${icon('book-open')}<span>Table of Contents</span></a><a class="nav-link" href="#/" data-r="dash">${icon('dash')}<span>Dashboard</span></a>`;
   h += `<div class="nav-h">${icon('flask')}<span>Core lab</span></div><div class="nav-list">`;
   CORE.forEach((c, i) => {
     h += `<a class="nav-link step" href="#/lab/${i}" data-r="lab${i}"><span class="num">${i + 1}</span><span class="nl"><b>${c[0]}</b><small>${c[1]}</small></span></a>`;
@@ -40,9 +40,6 @@ export function buildNav() {
     });
     h += '</div></details>';
   });
-  h += `<div class="nav-h nav-community-heading">${icon('learn')}<span>About BitSecure</span></div>`;
-  h += `<a class="nav-link" href="#/about" data-r="about">${icon('learn')}<span>About Us</span></a>`;
-  h += `<a class="nav-link" href="#/support" data-r="support">${icon('trophy')}<span>Support Us</span></a>`;
   $('#nav').innerHTML = h;
 }
 
@@ -78,9 +75,19 @@ export function setStage(id) {
  * Renders the breadcrumb trail in the top bar.
  */
 export function crumbs(parts) {
-  $('#crumbs').innerHTML = parts
-    .map((p, i) =>
-      i === parts.length - 1 ? `<b aria-current="page">${p}</b>` : `<span>${p}</span>`
-    )
-    .join('<i>/</i>');
+  const root = $('#crumbs');
+  if (!root) return;
+  root.replaceChildren();
+  parts.forEach((part, index) => {
+    if (index > 0) {
+      const separator = document.createElement('i');
+      separator.textContent = '/';
+      root.append(separator);
+    }
+    const item = document.createElement(index === parts.length - 1 ? 'b' : 'span');
+    if (index === parts.length - 1) item.setAttribute('aria-current', 'page');
+    // Breadcrumb labels are always rendered as text, never interpreted as HTML.
+    item.textContent = String(part ?? '');
+    root.append(item);
+  });
 }

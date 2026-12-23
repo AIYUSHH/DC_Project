@@ -27,13 +27,18 @@
 
 import { P, save } from './core/storage.js';
 import { $ } from './core/utils.js';
-import { buildNav } from './app/navigation.js';
+import { initGameUi } from './game/ui.js';
 import { route } from './app/router.js';
 import { applyTheme } from './app/theme.js';
 import { labInit } from './lab/lab-init.js';
 import { initModuleSearch } from './app/search.js';
+import { initCookieConsent } from './app/cookie-consent.js';
 import './modules/link-layer/framing.js';
 import './modules/link-layer/error-detection.js';
+import './modules/link-layer/line-coding.js';
+import './modules/link-layer/modulation.js';
+import './modules/link-layer/channel-capacity.js';
+import './modules/link-layer/mux-switching.js';
 import './modules/link-layer/stop-and-wait.js';
 import './modules/link-layer/sliding-window.js';
 import './modules/network-layer/subnets.js';
@@ -50,10 +55,14 @@ import './modules/application-layer/dns.js';
 import './modules/application-layer/http-tls.js';
 import './modules/advanced/encapsulation.js';
 import './modules/advanced/encryption.js';
+import './modules/advanced/key-exchange.js';
+import './modules/advanced/rsa.js';
+import './modules/advanced/signatures.js';
 import './modules/advanced/packet-capture.js';
 import './modules/advanced/troubleshooting.js';
 import './modules/advanced/firewall.js';
 import './modules/learning/protocol-comparison.js';
+import './modules/learning/osi-journey.js';
 import './modules/learning/journey.js';
 import './modules/learning/tutorials.js';
 import './modules/learning/challenges.js';
@@ -65,11 +74,12 @@ import { GROUPS } from './modules/registry.js';
  * One-time start-up: theme, navigation, core-lab controls, global handlers and the first route().
  */
 let hasBooted = false;
+initCookieConsent();
 function boot() {
   if (hasBooted) return;
   hasBooted = true;
   applyTheme(P.theme);
-  buildNav();
+  initGameUi();
   initModuleSearch();
   labInit();
   // Toggle the theme and remember the choice in saved progress (an empty theme means "follow the
@@ -80,37 +90,6 @@ function boot() {
     save();
     applyTheme(t);
   };
-  $('#menuBtn').onclick = () => document.body.classList.toggle('nav-open');
-  // Desktop sidebar toggle. Keep the preference across reloads without affecting the mobile drawer.
-  const appShell = $('.app');
-  const sidebarToggleBtn = $('#sidebarToggleBtn');
-  const updateSidebarToggle = collapsed => {
-    sidebarToggleBtn.setAttribute('aria-expanded', String(!collapsed));
-    sidebarToggleBtn.setAttribute('aria-label', collapsed ? 'Show sidebar' : 'Hide sidebar');
-    sidebarToggleBtn.setAttribute('title', collapsed ? 'Show sidebar' : 'Hide sidebar');
-  };
-
-  try {
-    const savedSidebarState = localStorage.getItem('bitsecure-sidebar-collapsed') === 'true';
-    appShell.classList.toggle('sidebar-collapsed', savedSidebarState);
-    updateSidebarToggle(savedSidebarState);
-  } catch (error) {
-    // The toggle remains usable even when browser storage is unavailable.
-  }
-
-  sidebarToggleBtn.onclick = () => {
-    const collapsed = appShell.classList.toggle('sidebar-collapsed');
-    updateSidebarToggle(collapsed);
-    try {
-      localStorage.setItem('bitsecure-sidebar-collapsed', String(collapsed));
-    } catch (error) {
-      // Do not block the UI if browser storage is unavailable.
-    }
-  };
-  $('#scrim').onclick = () => document.body.classList.remove('nav-open');
-  document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') document.body.classList.remove('nav-open');
-  });
   // Every change of the URL hash (link click, back/forward button, typed URL) re-runs the router.
   window.addEventListener('hashchange', route);
   route();
@@ -124,5 +103,5 @@ DC.mods.sort(
   (a, b) => GROUPS.findIndex(x => x.id === a.group) - GROUPS.findIndex(x => x.id === b.group)
 );
 document.addEventListener('auth-success', boot);
-// Handle the case where Firebase restores a verified session before this listener is registered.
-if (window.__bitSecureAuthenticated) boot();
+// The same app shell is used for both guest and signed-in sessions.
+if (window.__bitSecureAuthenticated || window.__bitSecureGuestMode) boot();

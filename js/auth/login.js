@@ -1,10 +1,15 @@
 /* Real email/password authentication through Firebase Auth. */
 import { auth } from './firebase-client.js';
-import { activateProgressForUser, deactivateProgressUser, flushProgressSync } from '../core/storage.js';
+import { claimUsername, getUserProfile, validateUsername } from './username-service.js';
+import { RAZORPAY_API_BASE_URL } from '../app/support-config.js';
+import { activateGuestProgress, activateProgressForUser, deactivateProgressUser, flushProgressSync } from '../core/storage.js';
 import {
   browserLocalPersistence,
   browserSessionPersistence,
+  GoogleAuthProvider,
+  getRedirectResult,
   createUserWithEmailAndPassword,
+  deleteUser,
   EmailAuthProvider,
   onAuthStateChanged,
   sendEmailVerification,
@@ -12,9 +17,11 @@ import {
   reauthenticateWithCredential,
   setPersistence,
   signInWithEmailAndPassword,
+  signInWithRedirect,
   signOut,
   updateProfile,
-  updatePassword
+  updatePassword,
+  reauthenticateWithPopup
 } from 'https://www.gstatic.com/firebasejs/13.1.0/firebase-auth.js';
 
 const loginScreen = document.getElementById('login-screen');
@@ -29,9 +36,34 @@ const profileMenu = document.getElementById('profileMenu');
 const profileBtn = document.getElementById('profileBtn');
 const profileDropdown = document.getElementById('profileDropdown');
 const profileName = document.getElementById('profileName');
+const profileUsername = document.getElementById('profileUsername');
 const profileEmail = document.getElementById('profileEmail');
 const profileAvatar = document.getElementById('profileAvatar');
+const profileTriggerLabel = document.getElementById('profileTriggerLabel');
+const profileAccessNote = document.getElementById('profileAccessNote');
+const profileSignInBtn = document.getElementById('profileSignInBtn');
+const profileSignUpBtn = document.getElementById('profileSignUpBtn');
+const profileSyncBtn = document.getElementById('profileSyncBtn');
+const guestContinueBtn = document.getElementById('guest-continue-btn');
 const changePasswordBtn = document.getElementById('changePasswordBtn');
+const deleteAccountBtn = document.getElementById('deleteAccountBtn');
+const deleteAccountDialog = document.getElementById('deleteAccountDialog');
+const deleteAccountForm = document.getElementById('deleteAccountForm');
+const deleteAccountPassword = document.getElementById('deleteAccountPassword');
+const deleteAccountConfirmation = document.getElementById('deleteAccountConfirmation');
+const deleteAccountMessage = document.getElementById('deleteAccountMessage');
+const deleteAccountSubmit = document.getElementById('deleteAccountSubmit');
+const cancelDeleteAccount = document.getElementById('cancelDeleteAccount');
+const deleteAccountLoading = document.getElementById('delete-account-loading');
+
+const editUsernameBtn = document.getElementById('editUsernameBtn');
+const editUsernameDialog = document.getElementById('editUsernameDialog');
+const editUsernameForm = document.getElementById('editUsernameForm');
+const editUsernameInput = document.getElementById('editUsernameInput');
+const editFullNameInput = document.getElementById('editFullNameInput');
+const usernameChangeMessage = document.getElementById('usernameChangeMessage');
+const usernameChangeSubmit = document.getElementById('usernameChangeSubmit');
+const cancelUsernameChange = document.getElementById('cancelUsernameChange');
 const changePasswordDialog = document.getElementById('changePasswordDialog');
 const changePasswordForm = document.getElementById('changePasswordForm');
 const currentPasswordInput = document.getElementById('currentPassword');
@@ -44,8 +76,11 @@ const signInTab = document.getElementById('signin-tab');
 const signUpTab = document.getElementById('signup-tab');
 const nameField = document.getElementById('name-field');
 const nameInput = document.getElementById('login-name');
+const usernameField = document.getElementById('username-field');
+const usernameInput = document.getElementById('login-username');
 const intro = document.getElementById('login-intro');
 const submitBtn = document.getElementById('login-submit');
+const googleSignInBtn = document.getElementById('google-signin-btn');
 const rememberMe = document.getElementById('remember-me');
 const forgotPasswordLink = document.getElementById('forgot-password');
 const verificationPanel = document.getElementById('verification-panel');
@@ -78,6 +113,9 @@ function hideAppAuthLoading() {
 }
 
 let authMode = 'signin';
+let authScreenRequested = false;
+let currentUserProfile = null;
+let usernameSetupRequired = false;
 
 const authLoading = document.getElementById('auth-loading');
 const authLoadingTitle = document.getElementById('auth-loading-title');
@@ -101,36 +139,89 @@ function setMessage(message, kind = 'error') {
   errorBox.classList.toggle('is-success', kind === 'success');
 }
 
-function closeProfileMenu() {
+function closeProfileMenu({ restoreFocus = false } = {}) {
+  const wasOpen = !profileDropdown.hidden;
   profileDropdown.hidden = true;
   profileBtn.setAttribute('aria-expanded', 'false');
+  if (restoreFocus && wasOpen) profileBtn.focus();
+}
+
+function profileMenuItems() {
+  return [...profileDropdown.querySelectorAll('.profile-menu-item:not([hidden]):not(:disabled)')];
+}
+
+function openProfileMenu({ focus = 'none' } = {}) {
+  profileDropdown.hidden = false;
+  profileBtn.setAttribute('aria-expanded', 'true');
+  const items = profileMenuItems();
+  if (focus === 'first') items[0]?.focus();
+  if (focus === 'last') items.at(-1)?.focus();
 }
 
 function renderProfile(user) {
-  const name = user.displayName?.trim() || user.email?.split('@')[0] || 'User';
+  const name = currentUserProfile?.fullName || user.displayName?.trim() || user.email?.split('@')[0] || 'User';
   profileName.textContent = name;
+  profileUsername.textContent = currentUserProfile?.usernameLower ? `@${currentUserProfile.usernameLower}` : 'Username setup required';
   profileEmail.textContent = user.email || '';
   profileAvatar.textContent = name.charAt(0).toUpperCase();
+  profileTriggerLabel.textContent = 'User Profile';
+  profileAccessNote.hidden = true;
+  profileSignInBtn.hidden = true;
+  profileSignUpBtn.hidden = true;
+  profileSyncBtn.hidden = true;
+  editUsernameBtn.hidden = false;
+  changePasswordBtn.hidden = !user.providerData.some(provider => provider.providerId === 'password');
+  logoutBtn.hidden = false;
+  deleteAccountBtn.hidden = false;
   profileBtn.setAttribute('aria-label', `User Profile: ${name}`);
 }
 
+function renderGuestProfile() {
+  profileName.textContent = 'Guest Mode';
+  profileUsername.textContent = '';
+  profileEmail.textContent = 'Progress is saved on this device.';
+  profileAvatar.textContent = 'G';
+  profileTriggerLabel.textContent = 'Guest Mode';
+  profileAccessNote.hidden = false;
+  profileSignInBtn.hidden = false;
+  profileSignUpBtn.hidden = false;
+  profileSyncBtn.hidden = false;
+  editUsernameBtn.hidden = true;
+  changePasswordBtn.hidden = true;
+  logoutBtn.hidden = true;
+  deleteAccountBtn.hidden = true;
+  profileBtn.setAttribute('aria-label', 'Guest Mode. Sign in or create an account to unlock cloud features.');
+}
+
 function showApp(user = auth.currentUser) {
+  authScreenRequested = false;
   hideAuthLoading();
-  // Keep a durable signal in case the application module finishes loading after this module.
-  window.__bitSecureAuthenticated = true;
+  hideAppAuthLoading();
+  window.__bitSecureAuthenticated = Boolean(user);
+  window.__bitSecureGuestMode = !user;
   if (user) renderProfile(user);
+  else renderGuestProfile();
   closeProfileMenu();
   loginScreen.hidden = true;
   appScreen.hidden = false;
   document.dispatchEvent(new CustomEvent('auth-success'));
 }
 
-function showLogin({ focus = false } = {}) {
+async function showGuestApp() {
+  await activateGuestProgress();
+  if (auth.currentUser?.emailVerified) return;
+  showApp(null);
+}
+
+function showLogin({ focus = false, mode = 'signin' } = {}) {
+  authScreenRequested = true;
   hideAppAuthLoading();
   window.__bitSecureAuthenticated = false;
+  window.__bitSecureGuestMode = false;
   appScreen.hidden = true;
   loginScreen.hidden = false;
   passwordInput.value = '';
+  setMode(mode);
   if (focus) emailInput.focus();
 }
 
@@ -144,8 +235,12 @@ function setMode(mode) {
   signUpTab.classList.toggle('is-active', signingUp);
   signInTab.setAttribute('aria-selected', String(!signingUp));
   signUpTab.setAttribute('aria-selected', String(signingUp));
+  signInTab.tabIndex = signingUp ? -1 : 0;
+  signUpTab.tabIndex = signingUp ? 0 : -1;
   nameField.hidden = !signingUp;
   nameInput.required = signingUp;
+  usernameField.hidden = !signingUp;
+  usernameInput.required = signingUp;
   passwordInput.autocomplete = signingUp ? 'new-password' : 'current-password';
   passwordInput.placeholder = signingUp ? 'At least 8 characters' : 'Your password';
   forgotPasswordLink.hidden = signingUp;
@@ -156,6 +251,7 @@ function setMode(mode) {
   submitBtn.innerHTML = signingUp
     ? 'Create Account <span aria-hidden="true">→</span>'
     : 'Sign In <span aria-hidden="true">→</span>';
+  googleSignInBtn.querySelector('span').textContent = signingUp ? 'Sign up with Google' : 'Continue with Google';
   setMessage('');
 }
 
@@ -194,8 +290,51 @@ function friendlyError(error) {
     'auth/unauthorized-domain': 'This website domain is not authorized in Firebase. Add it under Authentication settings → Authorized domains.',
     'auth/invalid-api-key': 'Firebase configuration is invalid. Check the web app configuration.'
   };
-  return messages[error?.code] || 'Authentication failed. Please try again.';
+  return messages[error?.code] || error?.message || 'Authentication failed. Please try again.';
 }
+
+const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+function friendlyGoogleError(error) {
+  const messages = {
+    'auth/account-exists-with-different-credential': 'An account already exists with this email using another sign-in method. Sign in with that method first; do not create a second account.',
+    'auth/credential-already-in-use': 'This Google account is already linked to another BitSecure account.',
+    'auth/operation-not-allowed': 'Google sign-in is not enabled. Enable the Google provider in Firebase Authentication settings.',
+    'auth/unauthorized-domain': 'This website domain is not authorized in Firebase. Add it under Authentication → Settings → Authorized domains.',
+    'auth/network-request-failed': 'Network error. Check your internet connection and try again.',
+    'auth/popup-blocked': 'Your browser blocked the sign-in window. Allow redirects/pop-ups and try again.',
+    'auth/too-many-requests': 'Too many attempts. Please wait a while and try again.'
+  };
+  return messages[error?.code] || friendlyError(error);
+}
+
+async function handleGoogleSignIn() {
+  googleSignInBtn.disabled = true;
+  setMessage('');
+  showAuthLoading(authMode === 'signup' ? 'Creating your account with Google...' : 'Connecting to Google...');
+  try {
+    // Respect the same Remember me choice used by email/password sign-in.
+    const persistence = rememberMe.checked ? browserLocalPersistence : browserSessionPersistence;
+    await setPersistence(auth, persistence);
+    await signInWithRedirect(auth, googleProvider);
+    // Firebase redirects away from this page; onAuthStateChanged restores the user on return.
+  } catch (error) {
+    hideAuthLoading();
+    setMessage(friendlyGoogleError(error));
+    googleSignInBtn.disabled = false;
+  }
+}
+
+googleSignInBtn.addEventListener('click', handleGoogleSignIn);
+
+// A successful redirect is completed by the existing auth-state listener below.
+// This also surfaces provider/configuration errors when Google sends the user back.
+getRedirectResult(auth).catch(error => {
+  hideAuthLoading();
+  setMessage(friendlyGoogleError(error));
+  googleSignInBtn.disabled = false;
+});
 
 function validEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
@@ -204,24 +343,63 @@ function validEmail(email) {
 signInTab.addEventListener('click', () => setMode('signin'));
 signUpTab.addEventListener('click', () => setMode('signup'));
 
+profileSignInBtn.addEventListener('click', () => showLogin({ focus: true, mode: 'signin' }));
+profileSignUpBtn.addEventListener('click', () => showLogin({ focus: true, mode: 'signup' }));
+profileSyncBtn.addEventListener('click', () => showLogin({ focus: true, mode: 'signup' }));
+guestContinueBtn.addEventListener('click', async () => {
+  authScreenRequested = false;
+  hideAuthLoading();
+  await showGuestApp();
+});
+window.addEventListener('bitsecure:open-auth', event => {
+  showLogin({ focus: true, mode: event.detail?.mode === 'signup' ? 'signup' : 'signin' });
+});
+
+document.querySelector('.auth-tabs').addEventListener('keydown', event => {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  event.preventDefault();
+  const useSignUp = event.key === 'End'
+    ? true
+    : event.key === 'Home'
+      ? false
+      : event.target === signInTab;
+  const nextTab = useSignUp ? signUpTab : signInTab;
+  setMode(useSignUp ? 'signup' : 'signin');
+  nextTab.focus();
+});
+
 loginForm.addEventListener('submit', async event => {
   event.preventDefault();
   setMessage('');
 
   const email = emailInput.value.trim().toLowerCase();
   const password = passwordInput.value;
-  const name = nameInput.value.trim();
+  const name = nameInput.value.trim().replace(/\s+/gu, ' ');
+  const username = usernameInput.value.trim();
 
   if (!validEmail(email)) {
     setMessage('Enter a valid email address.');
     emailInput.focus();
     return;
   }
-  if (!password || (authMode === 'signup' && !name)) {
+  if (!password || (authMode === 'signup' && (!name || !username))) {
     setMessage(authMode === 'signup'
-      ? 'Enter your name and password.'
+      ? 'Enter your full name, username and password.'
       : 'Enter your password.');
     return;
+  }
+  if (authMode === 'signup' && (name.length < 2 || name.length > 60)) {
+    setMessage('Enter a full name between 2 and 60 characters.');
+    nameInput.focus();
+    return;
+  }
+  if (authMode === 'signup') {
+    const usernameValidation = validateUsername(username);
+    if (!usernameValidation.valid) {
+      setMessage(usernameValidation.message);
+      usernameInput.focus();
+      return;
+    }
   }
   if (password.length < 8) {
     setMessage('Use a password with at least 8 characters.');
@@ -235,7 +413,16 @@ loginForm.addEventListener('submit', async event => {
   try {
     if (authMode === 'signup') {
       const credential = await createUserWithEmailAndPassword(auth, email, password);
-      await updateProfile(credential.user, { displayName: name });
+      try {
+        await updateProfile(credential.user, { displayName: name });
+        currentUserProfile = await claimUsername(credential.user, username, name);
+      } catch (signupError) {
+        // Do not leave an unusable Auth account behind if username reservation fails.
+        await deleteUser(credential.user).catch(() => {});
+        currentUserProfile = null;
+        throw signupError;
+      }
+      // Keep the claimed username if email delivery fails so the user can retry verification.
       await sendEmailVerification(credential.user);
       await signOut(auth);
 
@@ -335,9 +522,31 @@ function resetPasswordVisibility() {
 }
 
 profileBtn.addEventListener('click', () => {
-  const shouldOpen = profileDropdown.hidden;
-  profileDropdown.hidden = !shouldOpen;
-  profileBtn.setAttribute('aria-expanded', String(shouldOpen));
+  if (profileDropdown.hidden) openProfileMenu();
+  else closeProfileMenu();
+});
+
+profileBtn.addEventListener('keydown', event => {
+  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+  event.preventDefault();
+  openProfileMenu({ focus: event.key === 'ArrowDown' ? 'first' : 'last' });
+});
+
+profileDropdown.addEventListener('keydown', event => {
+  const items = profileMenuItems();
+  const currentIndex = items.indexOf(document.activeElement);
+  let nextIndex = null;
+  if (event.key === 'ArrowDown') nextIndex = (currentIndex + 1) % items.length;
+  if (event.key === 'ArrowUp') nextIndex = (currentIndex - 1 + items.length) % items.length;
+  if (event.key === 'Home') nextIndex = 0;
+  if (event.key === 'End') nextIndex = items.length - 1;
+  if (nextIndex !== null && items.length) {
+    event.preventDefault();
+    items[nextIndex].focus();
+  } else if (event.key === 'Escape') {
+    event.preventDefault();
+    closeProfileMenu({ restoreFocus: true });
+  }
 });
 
 document.addEventListener('click', event => {
@@ -345,7 +554,7 @@ document.addEventListener('click', event => {
 });
 
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape') closeProfileMenu();
+  if (event.key === 'Escape' && !profileDropdown.hidden) closeProfileMenu({ restoreFocus: true });
 });
 
 // Toggle visibility independently for each password field in the change-password dialog.
@@ -363,7 +572,48 @@ document.querySelectorAll('.password-visibility-btn[data-password-target]').forE
   });
 });
 
+function openProfileEditor({ required = false } = {}) {
+  const user = auth.currentUser;
+  if (!user) return;
+  usernameSetupRequired = required;
+  editUsernameForm.reset();
+  editFullNameInput.value = currentUserProfile?.fullName || user.displayName?.trim() || '';
+  editUsernameInput.value = currentUserProfile?.usernameLower || '';
+  document.getElementById('editUsernameDialogTitle').textContent = required ? 'Choose your BitSecure username' : 'Edit Profile';
+  cancelUsernameChange.hidden = required;
+  usernameChangeSubmit.textContent = required ? 'Save Username' : 'Save Profile';
+  usernameChangeMessage.textContent = required
+    ? 'Choose a unique username to finish setting up your account.'
+    : '';
+  usernameChangeMessage.classList.remove('is-success');
+  if (!editUsernameDialog.open) editUsernameDialog.showModal();
+  editUsernameInput.focus();
+}
+
+editUsernameBtn.addEventListener('click', () => {
+  closeProfileMenu();
+  openProfileEditor();
+});
+
+editUsernameDialog.addEventListener('cancel', event => {
+  if (usernameSetupRequired) event.preventDefault();
+});
+
+cancelUsernameChange.addEventListener('click', () => {
+  if (usernameSetupRequired) return;
+  editUsernameDialog.close();
+  editUsernameForm.reset();
+  usernameChangeMessage.textContent = '';
+  usernameChangeMessage.classList.remove('is-success');
+});
+
+function setUsernameMessage(message, success = false) {
+  usernameChangeMessage.textContent = message;
+  usernameChangeMessage.classList.toggle('is-success', success);
+}
+
 changePasswordBtn.addEventListener('click', () => {
+  if (changePasswordBtn.hidden) return;
   closeProfileMenu();
   changePasswordForm.reset();
   resetPasswordVisibility();
@@ -436,6 +686,166 @@ changePasswordForm.addEventListener('submit', async event => {
   }
 });
 
+editUsernameForm.addEventListener('submit', async event => {
+  event.preventDefault();
+
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) {
+    setUsernameMessage('Your session is unavailable. Please sign in again.');
+    return;
+  }
+
+  const newUsername = editUsernameInput.value.trim();
+  const newFullName = editFullNameInput.value.trim().replace(/\s+/gu, ' ');
+  const usernameValidation = validateUsername(newUsername);
+  if (!usernameValidation.valid) {
+    setUsernameMessage(usernameValidation.message);
+    editUsernameInput.focus();
+    return;
+  }
+  if (newFullName.length < 2 || newFullName.length > 60) {
+    setUsernameMessage('Enter a full name between 2 and 60 characters.');
+    editFullNameInput.focus();
+    return;
+  }
+
+  if (usernameValidation.username === currentUserProfile?.usernameLower &&
+      newFullName === (currentUserProfile?.fullName || user.displayName || '').trim()) {
+    setUsernameMessage('Your profile is already up to date.', true);
+    return;
+  }
+
+  usernameChangeSubmit.disabled = true;
+  editUsernameDialog.setAttribute('aria-busy', 'true');
+  setUsernameMessage('Saving your profile and reserving your username...');
+  const previousDisplayName = user.displayName || '';
+  try {
+    await updateProfile(user, { displayName: newFullName });
+    try {
+      currentUserProfile = await claimUsername(user, usernameValidation.username, newFullName);
+    } catch (claimError) {
+      await updateProfile(user, { displayName: previousDisplayName }).catch(() => {});
+      throw claimError;
+    }
+    renderProfile(user);
+
+    // Keep the existing weekly leaderboard identity in sync; profile saving does not
+    // depend on the optional leaderboard refresh succeeding.
+    try {
+      const { syncLeagueDisplayName } = await import('../game/league-service.js');
+      await syncLeagueDisplayName(newFullName, user.uid);
+    } catch (error) {
+      console.warn('Profile saved, but the weekly leaderboard identity could not be refreshed:', error);
+    }
+
+    editUsernameInput.value = currentUserProfile.usernameLower;
+    editFullNameInput.value = newFullName;
+    setUsernameMessage('Your profile has been updated successfully.', true);
+    if (usernameSetupRequired) {
+      usernameSetupRequired = false;
+      editUsernameDialog.close();
+    }
+  } catch (error) {
+    const messages = {
+      'auth/network-request-failed': 'Network error. Check your connection and try again.',
+      'auth/user-token-expired': 'Your session has expired. Please sign in again.',
+      'auth/invalid-user-token': 'Your session is no longer valid. Please sign in again.',
+      'auth/user-not-found': 'Your account could not be found. Please sign in again.'
+    };
+    setUsernameMessage(messages[error?.code] || error?.message || 'Unable to update your profile. Please try again.');
+  } finally {
+    usernameChangeSubmit.disabled = false;
+    editUsernameDialog.removeAttribute('aria-busy');
+  }
+});
+
+
+function setDeleteAccountMessage(message, success = false) {
+  deleteAccountMessage.textContent = message;
+  deleteAccountMessage.classList.toggle('is-success', success);
+}
+function setDeleteAccountLoading(loading) {
+  deleteAccountLoading.hidden = !loading;
+  deleteAccountDialog.setAttribute('aria-busy', String(loading));
+  deleteAccountSubmit.disabled = loading;
+  cancelDeleteAccount.disabled = loading;
+}
+deleteAccountBtn.addEventListener('click', () => {
+  closeProfileMenu();
+  const user = auth.currentUser;
+  if (!user) return;
+  deleteAccountPassword.hidden = !user.providerData.some(p => p.providerId === 'password');
+  deleteAccountPassword.querySelector('input').required = !deleteAccountPassword.hidden;
+  deleteAccountConfirmation.value = '';
+  deleteAccountForm.reset();
+  setDeleteAccountMessage('');
+  deleteAccountDialog.showModal();
+});
+cancelDeleteAccount.addEventListener('click', () => {
+  if (deleteAccountDialog.getAttribute('aria-busy') === 'true') return;
+  deleteAccountDialog.close();
+  deleteAccountForm.reset();
+  setDeleteAccountMessage('');
+});
+deleteAccountForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) {
+    setDeleteAccountMessage('Your session is unavailable. Sign in again before deleting your account.');
+    return;
+  }
+  if (deleteAccountConfirmation.value.trim() !== 'DELETE') {
+    setDeleteAccountMessage('Type DELETE exactly to confirm permanent account deletion.');
+    deleteAccountConfirmation.focus();
+    return;
+  }
+  setDeleteAccountLoading(true);
+  setDeleteAccountMessage('Re-authenticating your account...');
+  try {
+    const providers = user.providerData.map(p => p.providerId);
+    if (providers.includes('password')) {
+      const password = deleteAccountPassword.querySelector('input').value;
+      if (!password) throw new Error('Enter your current password to continue.');
+      await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, password));
+    } else if (providers.includes('google.com')) {
+      await reauthenticateWithPopup(user, googleProvider);
+    } else {
+      throw new Error('This sign-in method cannot re-authenticate in this browser. Sign out and sign in again, then retry.');
+    }
+    setDeleteAccountMessage('Securely deleting your account and associated learning data...');
+    const idToken = await user.getIdToken(true);
+    const response = await fetch(`${RAZORPAY_API_BASE_URL}/api/account/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+      body: JSON.stringify({ confirmation: 'DELETE' })
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !result.deleted) {
+      throw new Error(result.error || 'The account could not be deleted. Your sign-in account is still active.');
+    }
+    const uid = user.uid;
+    deactivateProgressUser();
+    try { localStorage.removeItem(`dcl.v2.user.${uid}`); } catch {}
+    // Leave unrelated session and guest-mode state untouched.
+    deleteAccountDialog.close();
+    authScreenRequested = false;
+    await signOut(auth);
+    window.location.hash = '#/';
+    // Firebase's auth-state listener switches to guest mode after sign-out.
+  } catch (error) {
+    const messages = {
+      'auth/wrong-password': 'The current password is incorrect.',
+      'auth/invalid-credential': 'The current password is incorrect.',
+      'auth/requires-recent-login': 'Please sign in again, then retry account deletion.',
+      'auth/popup-closed-by-user': 'Google re-authentication was cancelled.',
+      'auth/network-request-failed': 'Network error. Check your connection and try again.'
+    };
+    setDeleteAccountMessage(messages[error?.code] || error.message || 'Unable to delete your account. Please try again.');
+  } finally {
+    setDeleteAccountLoading(false);
+  }
+});
+
 logoutBtn.addEventListener('click', async () => {
   logoutBtn.disabled = true;
   closeProfileMenu();
@@ -443,10 +853,10 @@ logoutBtn.addEventListener('click', async () => {
   try {
     // Flush this account's latest progress before the Firebase session is cleared.
     await flushProgressSync();
+    authScreenRequested = false;
     await signOut(auth);
-    setMessage('You have been signed out.', 'success');
     hideAppAuthLoading();
-    showLogin({ focus: true });
+    // onAuthStateChanged restores the guest-local snapshot and returns to the learning app.
   } catch (error) {
     hideAppAuthLoading();
     setMessage(friendlyError(error));
@@ -462,26 +872,34 @@ localStorage.removeItem('bitsecure.demo-accounts');
 
 onAuthStateChanged(auth, async user => {
   if (user?.emailVerified) {
+    currentUserProfile = null;
     // Keep the loader visible while the account's cloud/local progress is restored.
     showAuthLoading('Restoring your learning progress...');
     try {
       await activateProgressForUser(user.uid);
+      currentUserProfile = await getUserProfile(user.uid);
     } catch (error) {
       // A progress-sync issue should not leave authentication stuck behind a spinner.
-      console.warn('Unable to fully restore learning progress:', error);
+      console.warn('Unable to fully restore learning progress or profile:', error);
     }
 
     // Auth events can overlap while a slow Firestore request is in flight. Do not display stale
     // progress if the user signed out or changed accounts before this restore finished.
     if (auth.currentUser?.uid !== user.uid || !auth.currentUser?.emailVerified) return;
     showApp(user);
+    if (!currentUserProfile?.usernameLower) openProfileEditor({ required: true });
     return;
   }
 
-  // Clear the in-memory state on sign-out so it cannot be reused by the next account.
+  // Unverified accounts stay on the requested sign-in screen. A normal signed-out visitor
+  // enters guest mode instead of being forced back to authentication.
   deactivateProgressUser();
+  if (authScreenRequested) {
+    hideAuthLoading();
+    loginScreen.hidden = false;
+    appScreen.hidden = true;
+    return;
+  }
   hideAuthLoading();
-  showLogin();
-  // Unverified users remain on the login screen. Signup signs out after sending
-  // the verification email; sign-in explicitly signs out any unverified account.
+  void showGuestApp();
 });
