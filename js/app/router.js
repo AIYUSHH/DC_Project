@@ -48,6 +48,8 @@ import { renderTableOfContents } from './table-of-contents.js';
 import { renderLearningPath } from './learning-path.js';
 import { renderMistakeNotebook } from './mistake-notebook.js';
 import { renderWeaknessAnalysis } from './weakness-analysis.js';
+import { renderCommunity } from '../social/community-screen.js';
+import { publishMyPublicProfile } from '../social/social-service.js';
 
 /**
  * DOM ids of the four core-lab screens, indexed by the number in #/lab/<n>.
@@ -117,6 +119,33 @@ export function route() {
     crumbs(['Explore', 'Table of Contents']);
     document.title = 'Table of Contents · BitSecure';
     cleanup = renderTableOfContents($('#info-page'));
+  } else if (kind === 'community' || kind === 'user') {
+    currentKey = kind === 'user' ? 'user-profile' : 'community';
+    setStage('info-page');
+    const page = $('#info-page');
+    if (kind === 'user') {
+      let username = '';
+      try {
+        username = decodeURIComponent(arg || '');
+      } catch {
+        location.hash = '#/community';
+        return;
+      }
+      // Validate before the breadcrumb sink and before renderCommunity's auth gate.
+      // Usernames are case-insensitive and follow the same 3-20 character policy as signup.
+      if (!/^[a-z0-9_]{3,20}$/i.test(username)) {
+        location.hash = '#/community';
+        return;
+      }
+      crumbs(['Community', '@' + username]);
+      document.title = '@' + username + ' · BitSecure';
+      cleanup = renderCommunity(page, 'user', username);
+    } else {
+      const section = ['followers', 'following'].includes(arg) ? arg : 'discover';
+      crumbs(['Community', section === 'discover' ? 'Discover learners' : section]);
+      document.title = 'Community · BitSecure';
+      cleanup = renderCommunity(page, section);
+    }
   } else if (kind === 'privacy') {
     currentKey = 'privacy';
     setStage('info-page');
@@ -145,6 +174,10 @@ export function route() {
       <section class="info-section">
         <h2>Cookies and browser storage</h2>
         <p>Essential browser storage supports core functionality, session-related state, preferences and cached learning progress. Your optional analytics choice is saved under <code>bitsecure.cookieConsent.v1</code>. The current consent component does not load an analytics or marketing tracker. You can reopen your choices using Cookie Settings in the footer. Clearing browser storage may remove local cache and preferences.</p>
+      </section>
+      <section class="info-section">
+        <h2>Community profiles</h2>
+        <p>When you use the signed-in BitSecure Community, your username, display name, XP and level, earned badges, completed modules, weekly league tier and rank, and learning streak are visible to other signed-in learners. Guest accounts cannot search or follow learners. Email addresses, quiz answers and private learning history are not included in public profiles.</p>
       </section>
       <section class="info-section">
         <h2>Sharing, retention and security</h2>
@@ -256,6 +289,9 @@ export function route() {
   checkAch();
   checkMeta();
   save();
+  if (window.__bitSecureAuthenticated && kind !== 'community' && kind !== 'user') {
+    void publishMyPublicProfile().catch(error => console.warn('[BitSecure] Public learner profile sync skipped.', error));
+  }
   updatePill();
   window.scrollTo(0, 0);
   document.body.classList.remove('nav-open');

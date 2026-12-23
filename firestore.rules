@@ -5,6 +5,10 @@ service cloud.firestore {
       return request.auth != null && request.auth.uid == userId;
     }
 
+    function verifiedSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
     function usernamePath(username) {
       return /databases/$(database)/documents/usernames/$(username);
     }
@@ -20,8 +24,58 @@ service cloud.firestore {
         && data.usernameLower.matches('^[a-z0-9_]{3,20}$');
     }
 
-    // The root user document stores public identity fields only. Progress, league,
-    // reward and history data remain in owner-only subcollections below.
+    function validPublicProfile(data) {
+      return data.keys().hasAll([
+        'uid', 'username', 'usernameLower', 'fullName', 'xp', 'level', 'levelTitle',
+        'achievements', 'completedModules', 'leagueTier', 'leagueRank',
+        'leagueWeekId', 'weeklyXp', 'streak', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid', 'username', 'usernameLower', 'fullName', 'xp', 'level', 'levelTitle',
+        'achievements', 'completedModules', 'leagueTier', 'leagueRank',
+        'leagueWeekId', 'weeklyXp', 'streak', 'updatedAt'
+      ])
+      && data.uid is string
+      && data.username is string
+      && data.usernameLower is string
+      && data.username == data.usernameLower
+      && data.username.matches('^[a-z0-9_]{3,20}$')
+      && data.fullName is string
+      && data.fullName.size() >= 2
+      && data.fullName.size() <= 60
+      && data.xp is number
+      && data.xp >= 0
+      && data.level is number
+      && data.level >= 1
+      && data.levelTitle is string
+      && data.achievements is list
+      && data.achievements.size() <= 100
+      && data.completedModules is list
+      && data.completedModules.size() <= 200
+      && data.leagueTier is string
+      && data.leagueRank is number
+      && data.leagueRank >= 0
+      && data.leagueWeekId is string
+      && data.weeklyXp is number
+      && data.weeklyXp >= 0
+      && data.streak is number
+      && data.streak >= 0
+      && data.updatedAt is timestamp;
+    }
+
+    // Signed-in users can view only the deliberately limited public profile projection.
+    match /publicProfiles/{userId} {
+      allow read: if verifiedSignedIn();
+      allow create, update: if verifiedSignedIn()
+        && signedInAs(userId)
+        && validPublicProfile(request.resource.data)
+        && request.resource.data.uid == userId
+        && get(/databases/$(database)/documents/users/$(userId)).data.usernameLower == request.resource.data.username;
+      allow delete: if false;
+    }
+
+    // The root user document stores identity only. Progress, league, rewards and history
+    // remain owner-only; social edges have the narrower rules below.
     match /users/{userId} {
       allow read: if signedInAs(userId);
       allow create, update: if signedInAs(userId)
@@ -31,8 +85,38 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    match /users/{userId}/following/{targetUid} {
+      allow read: if verifiedSignedIn();
+      allow create: if verifiedSignedIn()
+        && request.auth.uid == userId
+        && targetUid != userId
+        && request.resource.data.uid == targetUid
+        && existsAfter(/databases/$(database)/documents/users/$(targetUid)/followers/$(userId))
+        && exists(/databases/$(database)/documents/publicProfiles/$(targetUid));
+      allow delete: if verifiedSignedIn()
+        && request.auth.uid == userId
+        && !existsAfter(/databases/$(database)/documents/users/$(targetUid)/followers/$(userId));
+      allow update: if false;
+    }
+
+    match /users/{userId}/followers/{followerUid} {
+      allow read: if verifiedSignedIn();
+      allow create: if verifiedSignedIn()
+        && request.auth.uid == followerUid
+        && followerUid != userId
+        && request.resource.data.uid == followerUid
+        && existsAfter(/databases/$(database)/documents/users/$(followerUid)/following/$(userId))
+        && exists(/databases/$(database)/documents/publicProfiles/$(userId));
+      allow delete: if verifiedSignedIn()
+        && request.auth.uid == followerUid
+        && !existsAfter(/databases/$(database)/documents/users/$(followerUid)/following/$(userId));
+      allow update: if false;
+    }
+
     match /users/{userId}/{collectionId}/{document=**} {
-      allow read, write: if signedInAs(userId);
+      allow read, write: if signedInAs(userId)
+        && collectionId != 'following'
+        && collectionId != 'followers';
     }
 
     // Username reservations are readable to signed-in users for availability checks.
